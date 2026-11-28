@@ -20,6 +20,7 @@ import java.math.BigDecimal
 import org.apache.arrow.vector.BigIntVector
 import org.apache.arrow.vector.BitVector
 import org.apache.arrow.vector.DecimalVector
+import org.apache.arrow.vector.FieldVector
 import org.apache.arrow.vector.Float4Vector
 import org.apache.arrow.vector.Float8Vector
 import org.apache.arrow.vector.IntVector
@@ -29,12 +30,13 @@ import org.apache.arrow.vector.VectorSchemaRoot
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.arrow.schema.SchemaConverter
+import org.apache.parquet.column.ColumnReader
+import org.apache.parquet.column.impl.ColumnReadStoreImpl
 import org.apache.parquet.column.page.PageReadStore
-import org.apache.parquet.example.data.Group
 import org.apache.parquet.example.data.simple.convert.GroupRecordConverter
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
-import org.apache.parquet.io.ColumnIOFactory
+import org.apache.parquet.schema.MessageType
 import org.apache.parquet.schema.PrimitiveType
 
 class ParquetDataSource(val filename: String) : DataSource {
@@ -79,11 +81,32 @@ class ParquetIterator(
 
   val arrowSchema = SchemaConverter().fromParquet(parquetSchema).arrowSchema
 
-  val projectedArrowSchema =
+  /** Output columns in order. Empty projection means all columns, as in CSV. */
+  private val outputColumns =
+      projectedColumns.ifEmpty { arrowSchema.fields.map { it.name } }
+
+  /** Each column is read once, even if the projection names it twice. */
+  private val readColumns = outputColumns.distinct()
+
+  private val readArrowSchema =
       org.apache.arrow.vector.types.pojo.Schema(
-          projectedColumns.map { name ->
+          readColumns.map { name ->
             arrowSchema.fields.find { it.name == name }
           })
+
+  private val outputSchema =
+      io.andygrove.kquery.datatypes.SchemaConverter.fromArrow(
+          org.apache.arrow.vector.types.pojo.Schema(
+              outputColumns.map { readArrowSchema.findField(it) }))
+
+  /**
+   * Only the projected columns are requested from the reader, so column chunks
+   * for other columns are never read from disk.
+   */
+  val requestedParquetSchema =
+      MessageType(
+              parquetSchema.name, readColumns.map { parquetSchema.getType(it) })
+          .also { reader.setRequestedSchema(it) }
 
   var batch: RecordBatch? = null
 
@@ -112,81 +135,99 @@ class ParquetIterator(
     println("Reading $rows rows")
 
     val root =
-        VectorSchemaRoot.create(
-            projectedArrowSchema, ArrowAllocator.rootAllocator)
-    root.allocateNew()
-    root.rowCount = rows
+        VectorSchemaRoot.create(readArrowSchema, ArrowAllocator.rootAllocator)
+    try {
+      root.fieldVectors.forEach { it.setInitialCapacity(rows) }
+      root.allocateNew()
 
-    // Read data using GroupRecordConverter
-    val columnIO = ColumnIOFactory().getColumnIO(parquetSchema)
-    val recordReader =
-        columnIO.getRecordReader(pages, GroupRecordConverter(parquetSchema))
+      // Read each projected column straight from its column chunk into the
+      // matching Arrow vector, without assembling rows in between.
+      val columnStore =
+          ColumnReadStoreImpl(
+              pages,
+              GroupRecordConverter(requestedParquetSchema).rootConverter,
+              requestedParquetSchema,
+              reader.footer.fileMetaData.createdBy)
 
-    for (rowIndex in 0 until rows) {
-      val group: Group = recordReader.read()
-      for (projectionIndex in 0 until projectedColumns.size) {
-        val fieldName = projectedColumns[projectionIndex]
-        val fieldType = parquetSchema.getType(fieldName)
-        val vector = root.fieldVectors[projectionIndex]
-
-        if (group.getFieldRepetitionCount(fieldName) == 1) {
-          when (fieldType.asPrimitiveType().primitiveTypeName) {
-            PrimitiveType.PrimitiveTypeName.BOOLEAN -> {
-              (vector as BitVector).set(
-                  rowIndex, if (group.getBoolean(fieldName, 0)) 1 else 0)
-            }
-            PrimitiveType.PrimitiveTypeName.INT32 -> {
-              (vector as IntVector).set(
-                  rowIndex, group.getInteger(fieldName, 0))
-            }
-            PrimitiveType.PrimitiveTypeName.INT64 -> {
-              val longValue = group.getLong(fieldName, 0)
-              when (vector) {
-                is BigIntVector -> vector.set(rowIndex, longValue)
-                is DecimalVector -> {
-                  // Parquet stores decimals as unscaled integers, so we need to
-                  // apply the scale from the Arrow vector
-                  val unscaledValue =
-                      BigDecimal.valueOf(longValue, vector.scale)
-                  vector.set(rowIndex, unscaledValue)
-                }
-                else ->
-                    throw IllegalStateException(
-                        "Unsupported vector type for INT64: ${vector.javaClass}")
-              }
-            }
-            PrimitiveType.PrimitiveTypeName.FLOAT -> {
-              (vector as Float4Vector).set(
-                  rowIndex, group.getFloat(fieldName, 0))
-            }
-            PrimitiveType.PrimitiveTypeName.DOUBLE -> {
-              (vector as Float8Vector).set(
-                  rowIndex, group.getDouble(fieldName, 0))
-            }
-            PrimitiveType.PrimitiveTypeName.BINARY,
-            PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY -> {
-              val bytes = group.getBinary(fieldName, 0).bytes
-              when (vector) {
-                is VarCharVector -> vector.setSafe(rowIndex, bytes)
-                is VarBinaryVector -> vector.setSafe(rowIndex, bytes)
-                else ->
-                    throw IllegalStateException(
-                        "Unsupported vector type for binary: ${vector.javaClass}")
-              }
-            }
-            PrimitiveType.PrimitiveTypeName.INT96 -> {
-              // INT96 is used for timestamps in legacy Parquet files
-              val bytes = group.getInt96(fieldName, 0).bytes
-              (vector as VarBinaryVector).setSafe(rowIndex, bytes)
-            }
-          }
-        }
+      for ((name, vector) in readColumns.zip(root.fieldVectors)) {
+        columnStore.readerFor(name).readInto(vector, rows)
       }
+
+      root.rowCount = rows
+    } catch (e: Throwable) {
+      // the batch never reaches a consumer, so release its buffers here
+      root.close()
+      throw e
     }
 
-    val schema =
-        io.andygrove.kquery.datatypes.SchemaConverter.fromArrow(
-            projectedArrowSchema)
-    return RecordBatch(schema, root.fieldVectors.map { ArrowFieldVector(it) })
+    // A column named twice in the projection shares one vector; closing it
+    // twice is safe in Arrow.
+    return RecordBatch(
+        outputSchema,
+        outputColumns.map { ArrowFieldVector(root.getVector(it)) })
+  }
+
+  private fun ColumnReadStoreImpl.readerFor(name: String): ColumnReader =
+      getColumnReader(
+          requestedParquetSchema.getColumnDescription(arrayOf(name)))
+}
+
+/**
+ * Copy [rows] values into [vector]. Lambdas: setters on vector, getters on
+ * reader.
+ */
+private fun ColumnReader.readInto(vector: FieldVector, rows: Int) {
+  when (vector) {
+    is BitVector ->
+        readValues(vector, rows) { i -> set(i, if (boolean) 1 else 0) }
+    is IntVector -> readValues(vector, rows) { i -> set(i, integer) }
+    is BigIntVector -> readValues(vector, rows) { i -> set(i, long) }
+    is Float4Vector -> readValues(vector, rows) { i -> set(i, float) }
+    is Float8Vector -> readValues(vector, rows) { i -> set(i, double) }
+    is DecimalVector -> {
+      // Parquet stores decimals as unscaled integers; the scale comes from the
+      // Arrow vector
+      when (descriptor.primitiveType.primitiveTypeName) {
+        PrimitiveType.PrimitiveTypeName.INT32 ->
+            readValues(vector, rows) { i ->
+              set(i, BigDecimal.valueOf(integer.toLong(), scale))
+            }
+        PrimitiveType.PrimitiveTypeName.INT64 ->
+            readValues(vector, rows) { i ->
+              set(i, BigDecimal.valueOf(long, scale))
+            }
+        else ->
+            throw IllegalStateException(
+                "Unsupported Parquet type for decimal: ${descriptor.primitiveType}")
+      }
+    }
+    // INT96 (legacy timestamps) is also read as binary
+    is VarCharVector ->
+        readValues(vector, rows) { i -> setSafe(i, binary.bytes) }
+    is VarBinaryVector ->
+        readValues(vector, rows) { i -> setSafe(i, binary.bytes) }
+    else ->
+        throw IllegalStateException(
+            "Unsupported vector type: ${vector.javaClass}")
+  }
+}
+
+/**
+ * Loop over [rows] values of this column. A value is null when its definition
+ * level is below the column's maximum; otherwise [set] writes it
+ */
+private inline fun <V : FieldVector> ColumnReader.readValues(
+    vector: V,
+    rows: Int,
+    crossinline set: V.(Int) -> Unit
+) {
+  val maxDef = descriptor.maxDefinitionLevel
+  for (i in 0 until rows) {
+    if (currentDefinitionLevel < maxDef) {
+      vector.setNull(i)
+    } else {
+      vector.set(i)
+    }
+    consume()
   }
 }
