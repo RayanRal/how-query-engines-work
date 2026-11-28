@@ -12,6 +12,7 @@
 
 package io.andygrove.kquery.datasource
 
+import io.andygrove.kquery.datatypes.ArrowAllocator
 import java.io.File
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -50,6 +51,91 @@ class ParquetDataSourceTest {
     assertEquals("4,5,6,7,2,3,0,1,null", values.joinToString(","))
 
     assertFalse(it.hasNext())
+  }
+
+  @Test
+  fun `read multiple projected columns out of file order`() {
+    val parquet =
+        ParquetDataSource(File(dir, "alltypes_plain.parquet").absolutePath)
+    val it = parquet.scan(listOf("bigint_col", "id")).iterator()
+    assertTrue(it.hasNext())
+
+    val batch = it.next()
+    assertEquals(
+        listOf("bigint_col", "id"), batch.schema.fields.map { it.name })
+
+    val id = batch.field(1)
+    val ids = (0 until id.size()).map { id.getValue(it) }
+    assertEquals("4,5,6,7,2,3,0,1", ids.joinToString(","))
+
+    val bigint = batch.field(0)
+    val bigints = (0 until bigint.size()).map { bigint.getValue(it) }
+    assertEquals("0,10,0,10,0,10,0,10", bigints.joinToString(","))
+
+    assertFalse(it.hasNext())
+  }
+
+  @Test
+  fun `read all column types`() {
+    val parquet =
+        ParquetDataSource(File(dir, "alltypes_plain.parquet").absolutePath)
+    val columns = parquet.schema().fields.map { it.name }
+    val it = parquet.scan(columns).iterator()
+    assertTrue(it.hasNext())
+
+    val batch = it.next()
+    assertEquals(columns.size, batch.schema.fields.size)
+
+    fun values(name: String): String {
+      val col = batch.field(columns.indexOf(name))
+      return (0 until col.size()).joinToString(",") { "${col.getValue(it)}" }
+    }
+
+    assertEquals("4,5,6,7,2,3,0,1", values("id"))
+    assertEquals(
+        "true,false,true,false,true,false,true,false", values("bool_col"))
+    assertEquals("0,1,0,1,0,1,0,1", values("int_col"))
+    assertEquals("0.0,1.1,0.0,1.1,0.0,1.1,0.0,1.1", values("float_col"))
+    assertEquals("0.0,10.1,0.0,10.1,0.0,10.1,0.0,10.1", values("double_col"))
+    val timestamps = batch.field(columns.indexOf("timestamp_col"))
+    for (i in 0 until timestamps.size()) {
+      assertNotNull(timestamps.getValue(i))
+    }
+
+    assertFalse(it.hasNext())
+  }
+
+  @Test
+  fun `empty projection reads all columns`() {
+    val parquet =
+        ParquetDataSource(File(dir, "alltypes_plain.parquet").absolutePath)
+    val it = parquet.scan(listOf()).iterator()
+    assertTrue(it.hasNext())
+    val batch = it.next()
+    assertEquals(parquet.schema(), batch.schema)
+    assertEquals(8, batch.rowCount())
+  }
+
+  @Test
+  fun `duplicate projected column is returned twice`() {
+    val parquet =
+        ParquetDataSource(File(dir, "alltypes_plain.parquet").absolutePath)
+    val before = ArrowAllocator.rootAllocator.allocatedMemory
+    val it = parquet.scan(listOf("id", "int_col", "id")).iterator()
+    assertTrue(it.hasNext())
+    val batch = it.next()
+    assertEquals(
+        listOf("id", "int_col", "id"), batch.schema.fields.map { it.name })
+    for (col in listOf(0, 2)) {
+      val id = batch.field(col)
+      assertEquals(
+          "4,5,6,7,2,3,0,1",
+          (0 until id.size()).joinToString(",") { "${id.getValue(it)}" })
+    }
+
+    // closing the shared vector twice must not fail and must free everything
+    batch.close()
+    assertEquals(before, ArrowAllocator.rootAllocator.allocatedMemory)
   }
 
   @Test
