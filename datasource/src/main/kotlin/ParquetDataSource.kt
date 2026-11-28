@@ -137,6 +137,7 @@ class ParquetIterator(
     val root =
         VectorSchemaRoot.create(readArrowSchema, ArrowAllocator.rootAllocator)
     try {
+      root.fieldVectors.forEach { it.setInitialCapacity(rows) }
       root.allocateNew()
 
       // Read each projected column straight from its column chunk into the
